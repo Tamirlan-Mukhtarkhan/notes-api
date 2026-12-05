@@ -1,26 +1,69 @@
 import os
 import json
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
 NOTES = ["buy milk", "walk the dog", "write code"]
 GREETING = os.environ.get("GREETING", "notes api")
 
+REQUESTS = Counter(
+    "http_requests_total", "HTTP requests served", ["method", "route", "code"]
+)
+DURATION = Histogram(
+    "http_request_duration_seconds", "HTTP request duration in seconds", ["method", "route"]
+)
+
+KNOWN_ROUTES = {"/healthz", "/", "/notes", "/notes/count", "/metrics"}
+
 
 class Handler(BaseHTTPRequestHandler):
+    code = 500
+
+    def _route(self):
+        # the route, not the URL: /notes/42 and /notes/43 are the same route
+        path = self.path.split("?", 1)[0]
+        if path in KNOWN_ROUTES:
+            return path
+        if path.startswith("/notes/"):
+            return "/notes/{id}"
+        return "unmatched"
+
+    def _timed(self, handler):
+        start = time.perf_counter()
+        self.code = 500
+        try:
+            handler()
+        finally:
+            route = self._route()
+            REQUESTS.labels(self.command, route, str(self.code)).inc()
+            DURATION.labels(self.command, route).observe(time.perf_counter() - start)
+
     def do_GET(self):
+        self._timed(self._get)
+
+    def do_POST(self):
+        self._timed(self._post)
+
+    def do_DELETE(self):
+        self._timed(self._delete)
+
+    def _get(self):
         if self.path == "/healthz":
             self._send(200, b"ok")
         elif self.path == "/":
             self._send(200, GREETING.encode())
         elif self.path == "/notes":
-            body = json.dumps(NOTES).encode()
-            self._send(200, body)
+            self._send(200, json.dumps(NOTES).encode())
         elif self.path == "/notes/count":
             self._send(200, str(len(NOTES)).encode())
+        elif self.path == "/metrics":
+            self._send(200, generate_latest(), CONTENT_TYPE_LATEST)
         else:
             self._send(404, b"not found")
 
-    def do_POST(self):
+    def _post(self):
         if self.path == "/notes":
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length)
@@ -37,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found")
 
-    def do_DELETE(self):
+    def _delete(self):
         if self.path.startswith("/notes/"):
             try:
                 idx = int(self.path.split("/notes/")[1])
@@ -52,9 +95,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found")
 
-    def _send(self, code, body):
+    def _send(self, code, body, ctype="application/json"):
+        self.code = code
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
